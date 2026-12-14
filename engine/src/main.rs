@@ -116,6 +116,13 @@ fn main() {
                 engine.position = handle_position(&tokens);
             }
             "go" => {
+                let Ok(searchmoves) = parse_searchmoves(&engine.position, &tokens) else {
+                    // An invalid restriction must never become an unrestricted search.
+                    println!("bestmove (none)");
+                    io::stdout().flush().ok();
+                    continue;
+                };
+                let fallback = searchmoves.as_ref().and_then(|moves| moves.first().cloned());
                 let white_to_move = engine.position.side_to_move; // true = white
                 let duration = parse_go_deadline(&tokens, white_to_move);
                 let node_limit = if duration.is_none() {
@@ -140,13 +147,24 @@ fn main() {
                         best_move_nodes(
                             &engine.position, u64::MAX, Some(deadline),
                             engine.network.as_ref(), engine.num_threads,
+                            searchmoves,
                         )
                     } else if let Some(node_limit) = node_limit {
                         // Node-limited (existing behaviour).
                         best_move_nodes(
                             &engine.position, node_limit, None,
                             engine.network.as_ref(), engine.num_threads,
+                            searchmoves,
                         )
+                    } else if let Some(moves) = searchmoves {
+                        let depth = fixed_depth.expect("fixed-depth go must have a depth");
+                        if depth == 0 {
+                            None
+                        } else {
+                            search::best_move_from_root(
+                                &engine.position, depth, engine.network.as_ref(), moves,
+                            )
+                        }
                     } else {
                         // Fixed depth (existing behaviour).
                         best_move(
@@ -164,6 +182,9 @@ fn main() {
                         outcome.depth, outcome.score, outcome.nodes, time_ms, nps
                     );
                     println!("bestmove {}", outcome.best_move.to_uci());
+                } else if let Some(mv) = fallback {
+                    // No completed restricted iteration: do not report a score.
+                    println!("bestmove {}", mv.to_uci());
                 } else {
                     println!("bestmove (none)");
                 }
@@ -280,6 +301,36 @@ fn handle_position(tokens: &[&str]) -> Board {
     board
 }
 
+/// None means absent; an explicit empty, repeated or invalid list is an error.
+/// Match whole UCI strings against generated moves so promotions are distinct
+/// and special-move flags, generator order and duplicate handling stay exact.
+fn parse_searchmoves(board: &Board, tokens: &[&str]) -> Result<Option<Vec<movegen::Move>>, ()> {
+    let Some(index) = tokens.iter().position(|&t| t == "searchmoves") else {
+        return Ok(None);
+    };
+    let tail = &tokens[index + 1..];
+    if tail.contains(&"searchmoves") {
+        return Err(());
+    }
+    let mut requested: std::collections::HashSet<_> = tail
+        .iter()
+        .copied()
+        .take_while(|t| {
+            !matches!(
+                *t,
+                "ponder" | "wtime" | "btime" | "winc" | "binc" | "movestogo"
+                    | "depth" | "nodes" | "mate" | "movetime" | "infinite"
+            )
+        })
+        .collect();
+    let mut legal = movegen::generate_moves(board);
+    legal.retain(|mv| requested.remove(mv.to_uci().as_str()));
+    if legal.is_empty() || !requested.is_empty() {
+        return Err(());
+    }
+    Ok(Some(legal))
+}
+
 /// Parse a u64 value for a named key in "go" tokens (e.g. "wtime", "btime").
 fn parse_go_u64(tokens: &[&str], key: &str) -> Option<u64> {
     let idx = tokens.iter().position(|&t| t == key)?;
@@ -334,4 +385,85 @@ fn parse_go_nodes(tokens: &[&str]) -> Option<u64> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod searchmoves_tests {
+    use super::*;
+
+    fn allowed(board: &Board, go: &str) -> Vec<movegen::Move> {
+        parse_searchmoves(board, &go.split_whitespace().collect::<Vec<_>>())
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn absent_is_distinct_from_empty_or_invalid() {
+        let board = Board::startpos();
+        for go in [
+            "go searchmoves",
+            "go searchmoves depth 1",
+            "go searchmoves 0000",
+            "go searchmoves e2e4 e7e5",
+            "go searchmoves e2e4q",
+            "go searchmoves e2e4junk",
+            "go searchmoves é",
+            "go searchmoves e2e4 depth 1 searchmoves d2d4",
+        ] {
+            let tokens = go.split_whitespace().collect::<Vec<_>>();
+            assert!(parse_searchmoves(&board, &tokens).is_err(), "{go}");
+        }
+        assert!(parse_searchmoves(&board, &["go", "depth", "1"]).unwrap().is_none());
+    }
+
+    #[test]
+    fn restriction_is_a_set_in_legal_generator_order() {
+        let board = Board::startpos();
+        let expected: Vec<_> = movegen::generate_moves(&board)
+            .iter()
+            .map(movegen::Move::to_uci)
+            .filter(|m| m == "d2d4" || m == "e2e4")
+            .collect();
+        for go in [
+            "go searchmoves e2e4 d2d4 e2e4 depth 2",
+            "go nodes 500 searchmoves d2d4 e2e4",
+            "go wtime 1000 searchmoves e2e4 d2d4 btime 2000 winc 0 binc 0",
+        ] {
+            let moves = allowed(&board, go);
+            assert_eq!(moves.iter().map(movegen::Move::to_uci).collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn exact_promotions_and_generated_special_flags() {
+        let board = Board::from_fen("8/k1P5/2K5/8/8/8/8/8 w - - 2 40").unwrap();
+        for token in ["c7c8q", "c7c8r", "c7c8b", "c7c8n"] {
+            let moves = allowed(&board, &format!("go searchmoves {token}"));
+            assert_eq!(moves.len(), 1);
+            assert_eq!(moves[0].to_uci(), token);
+        }
+        for token in ["c7c8", "c7c8k", "c7c8qq"] {
+            assert!(parse_searchmoves(&board, &["go", "searchmoves", token]).is_err());
+        }
+        let castle = Board::from_fen("4k3/8/8/8/8/8/8/4K2R w K - 0 1").unwrap();
+        let ep = Board::from_fen("k7/8/8/3pP3/8/8/8/7K w - d6 0 36").unwrap();
+        assert_ne!(allowed(&castle, "go searchmoves e1g1")[0].flags & movegen::FLAG_CASTLING, 0);
+        assert_ne!(allowed(&ep, "go searchmoves e5d6")[0].flags & movegen::FLAG_EN_PASSANT, 0);
+    }
+
+    #[test]
+    fn tablebase_shortlists_apply_after_position_history() {
+        for (position, list) in [
+            ("position fen 8/8/2k5/4P3/8/3K4/8/8 b - - 0 37 moves c6d7 d3e4", "d7e8 d7d8 d7e7"),
+            ("position fen 8/5k2/8/2P5/4K3/8/8/6rR b - - 0 37 moves g1g4 e4f5", "g4g8 g4d4 g4g3 g4g2"),
+        ] {
+            let board = handle_position(&position.split_whitespace().collect::<Vec<_>>());
+            let moves = allowed(&board, &format!("go searchmoves {list}"));
+            assert_eq!(moves.len(), list.split_whitespace().count());
+            let result = search::best_move_from_root(&board, 2, None, moves.clone()).unwrap();
+            assert!(list.split_whitespace().any(|m| m == result.best_move.to_uci()));
+            let result = best_move_nodes(&board, 500, None, None, 2, Some(moves)).unwrap();
+            assert!(list.split_whitespace().any(|m| m == result.best_move.to_uci()));
+        }
+    }
 }
