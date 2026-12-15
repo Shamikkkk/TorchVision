@@ -1649,7 +1649,15 @@ fn ab_search<E: SearchEvaluation>(
 /// Search for the best move at the given depth.
 /// Returns None if no legal moves exist (checkmate or stalemate).
 pub fn best_move(board: &Board, depth: u32, network: Option<&nnue::Network>) -> Option<SearchOutcome> {
-    let moves = generate_moves(board);
+    best_move_from_root(board, depth, network, generate_moves(board))
+}
+
+pub(super) fn best_move_from_root(
+    board: &Board,
+    depth: u32,
+    network: Option<&nnue::Network>,
+    moves: Vec<Move>,
+) -> Option<SearchOutcome> {
     if moves.is_empty() {
         return None;
     }
@@ -1731,6 +1739,7 @@ fn best_move_with_state<E: SearchEvaluation>(
 /// Exits when `stop` is set to true by the main thread.
 fn smp_worker<E: SearchEvaluation>(
     board: &Board,
+    root_moves: &[Move],
     tt: &TTable,
     stop: &AtomicBool,
     deadline: Option<std::time::Instant>,
@@ -1742,10 +1751,6 @@ fn smp_worker<E: SearchEvaluation>(
     let mut history: History = [[[0i32; 64]; 64]; 2];
     let mut counter_moves: CounterMoves = [[None; 64]; 2];
     let nodes = AtomicU64::new(0);
-    let moves = generate_moves(board);
-    if moves.is_empty() {
-        return 0;
-    }
     let root_stack_depth = eval_state.stack_depth();
 
     // Each worker starts at a slightly different depth to ensure
@@ -1763,7 +1768,7 @@ fn smp_worker<E: SearchEvaluation>(
 
         let root_hash = board.zobrist_hash();
         let tt_move = tt.probe(root_hash).and_then(|e| e.best_move());
-        let mut ordered_moves = moves.clone();
+        let mut ordered_moves = root_moves.to_vec();
         order_moves(board, &mut ordered_moves, &killers, 0, tt_move, &history, &counter_moves, None);
 
         for mv in &ordered_moves {
@@ -1955,8 +1960,16 @@ mod root_budget_test_hook {
     }
 }
 
-pub fn best_move_nodes(board: &Board, node_limit: u64, deadline: Option<std::time::Instant>, network: Option<&nnue::Network>, num_threads: usize) -> Option<SearchOutcome> {
-    let moves = generate_moves(board);
+pub fn best_move_nodes(
+    board: &Board,
+    node_limit: u64,
+    deadline: Option<std::time::Instant>,
+    network: Option<&nnue::Network>,
+    num_threads: usize,
+    searchmoves: Option<Vec<Move>>,
+) -> Option<SearchOutcome> {
+    let restricted = searchmoves.is_some();
+    let moves = searchmoves.unwrap_or_else(|| generate_moves(board));
     if moves.is_empty() {
         return None;
     }
@@ -1968,6 +1981,7 @@ pub fn best_move_nodes(board: &Board, node_limit: u64, deadline: Option<std::tim
             deadline,
             num_threads,
             moves,
+            restricted,
             NnueSearchState::from_root(network, board),
         ),
         None => best_move_nodes_with_state(
@@ -1976,6 +1990,7 @@ pub fn best_move_nodes(board: &Board, node_limit: u64, deadline: Option<std::tim
             deadline,
             num_threads,
             moves,
+            restricted,
             PestoSearchState,
         ),
     }
@@ -1987,6 +2002,7 @@ fn best_move_nodes_with_state<E: SearchEvaluation>(
     deadline: Option<std::time::Instant>,
     num_threads: usize,
     moves: Vec<Move>,
+    restricted: bool,
     mut eval_state: E,
 ) -> Option<SearchOutcome> {
     let asp_delta = TUNE_ASPIRATION_DELTA.load(Ordering::Relaxed);
@@ -2006,6 +2022,9 @@ fn best_move_nodes_with_state<E: SearchEvaluation>(
         // each closure — avoids moving TTable/AtomicBool out of the frame.
         let tt_ref   = &tt;
         let stop_ref = &stop;
+        // All workers and aspiration attempts order their own copy of the
+        // same legal root set. Descendant move generation is unrestricted.
+        let root_moves = moves.as_slice();
         let num_workers = num_threads.saturating_sub(1);
         let mut worker_handles = Vec::with_capacity(num_workers);
         for thread_id in 1..=num_workers {
@@ -2013,6 +2032,7 @@ fn best_move_nodes_with_state<E: SearchEvaluation>(
             worker_handles.push(s.spawn(move || {
                 smp_worker(
                     board,
+                    root_moves,
                     tt_ref,
                     stop_ref,
                     deadline,
@@ -2208,9 +2228,9 @@ fn best_move_nodes_with_state<E: SearchEvaluation>(
                     prev_score = Some(score);
                 }
             } else {
-                // Budget exhausted mid-iteration. Only commit if we have no prior
-                // result at all (otherwise keep the last fully-searched depth).
-                if best_overall.is_none() {
+                // Keep the legacy partial depth-one result for unrestricted go.
+                // Restricted go has a legal, unscored fallback at the UCI boundary.
+                if !restricted && best_overall.is_none() {
                     if let Some((mv, score)) = iter_best {
                         best_overall = Some((mv, score, depth));
                     }
@@ -2828,7 +2848,7 @@ mod tests {
         let fixed = best_move(&board, 2, Some(&network));
         assert!(fixed.is_some(), "fixed-depth NNUE search returned no move");
 
-        let iterative = best_move_nodes(&board, 1_000, None, Some(&network), 2);
+        let iterative = best_move_nodes(&board, 1_000, None, Some(&network), 2, None);
         assert!(iterative.is_some(), "iterative NNUE search returned no move");
     }
 
@@ -2838,6 +2858,64 @@ mod tests {
         fn drop(&mut self) {
             root_budget_test_hook::clear();
         }
+    }
+
+    #[test]
+    fn restricted_worker_searches_only_allowed_root_children() {
+        // Exercise the worker directly so it cannot be stopped before its first
+        // move by a faster main thread. Only the first edge is restricted.
+        #[derive(Clone, Copy)]
+        struct CheckRoot {
+            allowed_hash: u64,
+            depth: usize,
+        }
+        impl SearchEvaluation for CheckRoot {
+            fn evaluate(&self, board: &Board) -> i32 {
+                evaluate(board)
+            }
+            fn push_child(&mut self, _: &Board, child: &Board) {
+                if self.depth == 0 {
+                    assert_eq!(child.zobrist_hash(), self.allowed_hash);
+                }
+                self.depth += 1;
+            }
+            fn pop_child(&mut self) {
+                self.depth -= 1;
+            }
+            fn fork_root(&self) -> Self {
+                *self
+            }
+            fn stack_depth(&self) -> usize {
+                // Stateful evaluators count the root itself; zero means stateless.
+                self.depth + 1
+            }
+        }
+        let board = Board::startpos();
+        let only = parse_uci_move(&board, "h2h3").unwrap();
+        let state = CheckRoot {
+            allowed_hash: make_move(&board, &only).zobrist_hash(),
+            depth: 0,
+        };
+        let nodes = smp_worker(
+            &board, &[only], &TTable::new(), &AtomicBool::new(false), None, 100, state, 1,
+        );
+        assert!(nodes > 0);
+    }
+
+    #[test]
+    fn restricted_partial_depth_one_is_not_a_completed_score() {
+        let board = Board::startpos();
+        let moves = vec![
+            parse_uci_move(&board, "a2a3").unwrap(),
+            parse_uci_move(&board, "h2h3").unwrap(),
+        ];
+        // Each startpos depth-one move costs an AB and a qsearch entry.
+        // One node stops before the first score; three after one scored move.
+        for limit in [1, 3] {
+            assert!(best_move_nodes(&board, limit, None, None, 1, Some(moves.clone())).is_none());
+        }
+        assert!(best_move_nodes(&board, 1, None, None, 1, None).is_none());
+        assert_eq!(best_move_nodes(&board, 3, None, None, 1, None).unwrap().depth, 1);
     }
 
     #[test]
@@ -2970,7 +3048,7 @@ mod tests {
             root_budget_test_hook::install(config);
             let reset = RootHookReset;
 
-            let actual = best_move_nodes(&board, u64::MAX, None, None, 1)
+            let actual = best_move_nodes(&board, u64::MAX, None, None, 1, None)
                 .unwrap_or_else(|| panic!("{label}: expected preserved depth-1 result"));
             let state = root_budget_test_hook::take();
             drop(reset);
