@@ -6,7 +6,10 @@ mod search;
 
 use board::Board;
 use nnue::Network;
-use search::{best_move, best_move_nodes, parse_uci_move, set_tune_param, set_iid_enable};
+use search::{
+    RootSearchResult, best_move, best_move_nodes, parse_uci_move, set_iid_enable,
+    set_tune_param,
+};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
@@ -130,7 +133,7 @@ fn main() {
                 };
                 let started = std::time::Instant::now();
 
-                let result =
+                let result: Option<RootSearchResult> =
                     if let Some(duration) = duration {
                         // Time-based: unlimited nodes, hard deadline.
                         // `started` is the same clock read that historically
@@ -154,18 +157,23 @@ fn main() {
                             fixed_depth.expect("fixed-depth go must have a depth"),
                             engine.network.as_ref(),
                         )
+                        .map(RootSearchResult::Scored)
                     };
                 let time_ms = started.elapsed().as_millis();
 
-                if let Some(outcome) = result {
-                    let nps = bench::nodes_per_second(outcome.nodes, time_ms);
-                    println!(
-                        "info depth {} score cp {} nodes {} time {} nps {}",
-                        outcome.depth, outcome.score, outcome.nodes, time_ms, nps
-                    );
-                    println!("bestmove {}", outcome.best_move.to_uci());
-                } else {
-                    println!("bestmove (none)");
+                match result {
+                    Some(RootSearchResult::Scored(outcome)) => {
+                        let nps = bench::nodes_per_second(outcome.nodes, time_ms);
+                        println!(
+                            "info depth {} score cp {} nodes {} time {} nps {}",
+                            outcome.depth, outcome.score, outcome.nodes, time_ms, nps
+                        );
+                        println!("bestmove {}", outcome.best_move.to_uci());
+                    }
+                    Some(RootSearchResult::Fallback(best_move)) => {
+                        println!("bestmove {}", best_move.to_uci());
+                    }
+                    None => println!("bestmove (none)"),
                 }
                 io::stdout().flush().ok();
             }

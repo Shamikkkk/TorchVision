@@ -63,6 +63,35 @@ pub struct SearchOutcome {
     pub nodes: u64,
 }
 
+/// Root result for budget-limited searches.
+///
+/// A fallback is a legal move retained independently of recursive search. It
+/// deliberately carries no score, completed depth, or node result.
+#[derive(Debug)]
+pub(crate) enum RootSearchResult {
+    Scored(SearchOutcome),
+    Fallback(Move),
+}
+
+/// Internal recursive-search result. Budget exhaustion is deliberately kept
+/// out of the numeric score domain so no caller can negate it, treat it as a
+/// bound, or publish it to the transposition table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchValue {
+    Score(i32),
+    Aborted,
+}
+
+impl SearchValue {
+    #[inline]
+    fn negated(self) -> Self {
+        match self {
+            Self::Score(score) => Self::Score(-score),
+            Self::Aborted => Self::Aborted,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Transposition table
 // ---------------------------------------------------------------------------
@@ -221,9 +250,9 @@ impl TTable {
 
 /// Adjust mate scores for TT storage (make ply-independent).
 fn tt_score_store(score: i32, ply: usize) -> i32 {
-    if score > CHECKMATE - MAX_DEPTH as i32 {
+    if score >= TT_MATE_SCORE_THRESHOLD {
         score + ply as i32
-    } else if score < -(CHECKMATE - MAX_DEPTH as i32) {
+    } else if score <= -TT_MATE_SCORE_THRESHOLD {
         score - ply as i32
     } else {
         score
@@ -232,9 +261,9 @@ fn tt_score_store(score: i32, ply: usize) -> i32 {
 
 /// Adjust mate scores from TT retrieval (make ply-relative).
 fn tt_score_probe(score: i32, ply: usize) -> i32 {
-    if score > CHECKMATE - MAX_DEPTH as i32 {
+    if score >= TT_MATE_SCORE_THRESHOLD {
         score - ply as i32
-    } else if score < -(CHECKMATE - MAX_DEPTH as i32) {
+    } else if score <= -TT_MATE_SCORE_THRESHOLD {
         score + ply as i32
     } else {
         score
@@ -894,6 +923,8 @@ fn eval_king(
 // ---------------------------------------------------------------------------
 
 const MAX_DEPTH: usize = 64;
+const MAX_SEARCH_PLY: usize = 2 * MAX_DEPTH;
+const TT_MATE_SCORE_THRESHOLD: i32 = CHECKMATE - MAX_SEARCH_PLY as i32;
 const ACCUMULATOR_STACK_CAPACITY: usize = MAX_DEPTH + 16;
 
 /// Search-local evaluation state. The generic search body is monomorphised
@@ -1304,59 +1335,280 @@ fn time_up(deadline: Option<std::time::Instant>, stop: &AtomicBool) -> bool {
 // Quiescence search
 // ---------------------------------------------------------------------------
 
-/// Search captures only until the position is quiet.
-fn quiescence<E: SearchEvaluation>(board: &Board, mut alpha: i32, beta: i32, ply: usize, eval_state: &mut E, nodes: &AtomicU64, node_limit: u64, deadline: Option<std::time::Instant>, stop: &AtomicBool) -> i32 {
+#[cfg(test)]
+mod qsearch_test_observer {
+    use super::Move;
+    use std::cell::RefCell;
+
+    #[derive(Clone, Debug, Default)]
+    pub(super) struct Config {
+        pub forced_first: Vec<(usize, String)>,
+        pub stop_after_child: Option<(usize, usize)>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct Entry {
+        pub ply: usize,
+        pub in_check: bool,
+        pub legal_moves: Vec<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct OrderedMoves {
+        pub ply: usize,
+        pub moves: Vec<String>,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub(super) struct Snapshot {
+        pub entries: Vec<Entry>,
+        pub ordered: Vec<OrderedMoves>,
+        pub searched: Vec<(usize, String)>,
+        pub boundary_hits: Vec<(usize, bool)>,
+        pub max_ply: usize,
+    }
+
+    #[derive(Debug)]
+    struct State {
+        config: Config,
+        snapshot: Snapshot,
+    }
+
+    thread_local! {
+        static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    }
+
+    pub(super) struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            STATE.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        }
+    }
+
+    pub(super) fn install(config: Config) -> Guard {
+        STATE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            assert!(slot.is_none(), "qsearch test observer already installed");
+            *slot = Some(State {
+                config,
+                snapshot: Snapshot::default(),
+            });
+        });
+        Guard
+    }
+
+    pub(super) fn snapshot() -> Snapshot {
+        STATE.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .expect("qsearch test observer is not installed")
+                .snapshot
+                .clone()
+        })
+    }
+
+    pub(super) fn record_entry(ply: usize, in_check: bool, moves: &[Move]) {
+        STATE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let Some(state) = slot.as_mut() else {
+                return;
+            };
+            state.snapshot.max_ply = state.snapshot.max_ply.max(ply);
+            state.snapshot.entries.push(Entry {
+                ply,
+                in_check,
+                legal_moves: moves.iter().map(Move::to_uci).collect(),
+            });
+        });
+    }
+
+    pub(super) fn prepare_and_record(ply: usize, moves: &mut [Move]) {
+        STATE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let Some(state) = slot.as_mut() else {
+                return;
+            };
+
+            if let Some((_, target)) = state
+                .config
+                .forced_first
+                .iter()
+                .find(|(target_ply, _)| *target_ply == ply)
+            {
+                let index = moves
+                    .iter()
+                    .position(|mv| mv.to_uci() == *target)
+                    .unwrap_or_else(|| {
+                        panic!("forced qsearch move {target} is not legal at ply {ply}")
+                    });
+                moves.swap(0, index);
+            }
+
+            state.snapshot.ordered.push(OrderedMoves {
+                ply,
+                moves: moves.iter().map(Move::to_uci).collect(),
+            });
+        });
+    }
+
+    pub(super) fn before_child(ply: usize, mv: &Move) {
+        STATE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if let Some(state) = slot.as_mut() {
+                state.snapshot.searched.push((ply, mv.to_uci()));
+            }
+        });
+    }
+
+    pub(super) fn should_stop_after_child(ply: usize) -> bool {
+        STATE.with(|slot| {
+            let slot = slot.borrow();
+            let Some(state) = slot.as_ref() else {
+                return false;
+            };
+            let Some((target_ply, target_count)) = state.config.stop_after_child else {
+                return false;
+            };
+            target_ply == ply
+                && state
+                    .snapshot
+                    .searched
+                    .iter()
+                    .filter(|(searched_ply, _)| *searched_ply == ply)
+                    .count()
+                    == target_count
+        })
+    }
+
+    pub(super) fn record_boundary(ply: usize, in_check: bool) {
+        STATE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if let Some(state) = slot.as_mut() {
+                state.snapshot.boundary_hits.push((ply, in_check));
+            }
+        });
+    }
+}
+
+/// Existing MVV/LVA score used to order qsearch captures.
+fn quiescence_capture_score(board: &Board, mv: &Move) -> i32 {
+    let victim = if mv.flags & movegen::FLAG_EN_PASSANT != 0 {
+        MVV_LVA_VAL[0]
+    } else {
+        piece_val_on(board, mv.to_sq, !board.side_to_move)
+    };
+    victim - piece_val_on(board, mv.from_sq, board.side_to_move) / 10
+}
+
+/// Search captures until quiet, or every legal evasion while checked.
+fn quiescence<E: SearchEvaluation>(board: &Board, mut alpha: i32, beta: i32, ply: usize, eval_state: &mut E, nodes: &AtomicU64, node_limit: u64, deadline: Option<std::time::Instant>, stop: &AtomicBool) -> SearchValue {
     nodes.fetch_add(1, Ordering::Relaxed);
 
+    let in_check = is_in_check(board);
     let all_moves = generate_moves(board);
+
+    #[cfg(test)]
+    qsearch_test_observer::record_entry(ply, in_check, &all_moves);
 
     // Detect checkmate / stalemate before stand-pat (must not be masked by beta cutoff)
     if all_moves.is_empty() {
-        if is_in_check(board) {
-            return -(CHECKMATE - ply as i32);
+        if in_check {
+            return SearchValue::Score(-(CHECKMATE - ply as i32));
         }
-        return 0;
+        return SearchValue::Score(0);
     }
 
-    let stand_pat = eval_state.evaluate(board);
-    if stand_pat >= beta {
-        return beta;
-    }
-    if stand_pat > alpha {
-        alpha = stand_pat;
-    }
-
-    // Collect and order captures by MVV-LVA; prune SEE-negative captures
-    let mut captures: Vec<Move> = all_moves
-        .into_iter()
-        .filter(|m| m.flags & movegen::FLAG_CAPTURE != 0 && see(board, m) >= 0)
-        .collect();
-    sort_moves_by_cached_score(&mut captures, |mv| {
-        let victim = if mv.flags & movegen::FLAG_EN_PASSANT != 0 {
-            MVV_LVA_VAL[0]
-        } else {
-            piece_val_on(board, mv.to_sq, !board.side_to_move)
-        };
-        victim - piece_val_on(board, mv.from_sq, board.side_to_move) / 10
-    });
-
-    for mv in &captures {
-        if nodes.load(Ordering::Relaxed) >= node_limit || time_up(deadline, stop) {
-            break;
+    let moves = if in_check {
+        // Terminal handling above takes precedence over the emergency cap.
+        // A checked nonterminal boundary node is deliberately neutral: it may
+        // neither stand pat nor create a child beyond MAX_SEARCH_PLY.
+        if ply >= MAX_SEARCH_PLY {
+            #[cfg(test)]
+            qsearch_test_observer::record_boundary(ply, true);
+            return SearchValue::Score(0);
         }
-        let new_board = make_move(board, mv);
-        let score = with_real_child(eval_state, board, &new_board, |child_state| {
-            -quiescence(&new_board, -beta, -alpha, ply + 1, child_state, nodes, node_limit, deadline, stop)
+
+        // Every legal evasion is retained. Captures are ordered first with the
+        // existing cached qsearch score; quiet evasions keep generator order.
+        let mut captures = Vec::new();
+        let mut quiets = Vec::new();
+        for mv in all_moves {
+            if mv.flags & movegen::FLAG_CAPTURE != 0 {
+                captures.push(mv);
+            } else {
+                quiets.push(mv);
+            }
+        }
+        sort_moves_by_cached_score(&mut captures, |mv| {
+            quiescence_capture_score(board, mv)
         });
+        captures.extend(quiets);
+        captures
+    } else {
+        let stand_pat = eval_state.evaluate(board);
+        if stand_pat >= beta {
+            return SearchValue::Score(beta);
+        }
+        if stand_pat > alpha {
+            alpha = stand_pat;
+        }
+
+        if ply >= MAX_SEARCH_PLY {
+            #[cfg(test)]
+            qsearch_test_observer::record_boundary(ply, false);
+            return SearchValue::Score(alpha);
+        }
+
+        // Preserve ordinary qsearch: captures only, SEE-negative captures
+        // pruned, with the same cached MVV/LVA ordering.
+        let mut captures: Vec<Move> = all_moves
+            .into_iter()
+            .filter(|mv| mv.flags & movegen::FLAG_CAPTURE != 0 && see(board, mv) >= 0)
+            .collect();
+        sort_moves_by_cached_score(&mut captures, |mv| {
+            quiescence_capture_score(board, mv)
+        });
+        captures
+    };
+
+    #[cfg(test)]
+    let mut moves = moves;
+    #[cfg(test)]
+    qsearch_test_observer::prepare_and_record(ply, &mut moves);
+
+    for mv in &moves {
+        if nodes.load(Ordering::Relaxed) >= node_limit || time_up(deadline, stop) {
+            return SearchValue::Aborted;
+        }
+        #[cfg(test)]
+        qsearch_test_observer::before_child(ply, mv);
+        let new_board = make_move(board, mv);
+        let child = with_real_child(eval_state, board, &new_board, |child_state| {
+            quiescence(&new_board, -beta, -alpha, ply + 1, child_state, nodes, node_limit, deadline, stop).negated()
+        });
+        #[cfg(test)]
+        if qsearch_test_observer::should_stop_after_child(ply) {
+            stop.store(true, Ordering::Relaxed);
+        }
+        let score = match child {
+            SearchValue::Score(score) => score,
+            SearchValue::Aborted => return SearchValue::Aborted,
+        };
+        if nodes.load(Ordering::Relaxed) >= node_limit || time_up(deadline, stop) {
+            return SearchValue::Aborted;
+        }
         if score >= beta {
-            return beta;
+            return SearchValue::Score(beta);
         }
         if score > alpha {
             alpha = score;
         }
     }
 
-    alpha
+    SearchValue::Score(alpha)
 }
 
 // ---------------------------------------------------------------------------
@@ -1372,7 +1624,10 @@ pub fn alpha_beta(board: &Board, depth: u32, alpha: i32, beta: i32) -> i32 {
     let tt = TTable::new();
     let stop = AtomicBool::new(false);
     let mut eval_state = PestoSearchState;
-    ab_search(board, depth, alpha, beta, 0, &mut killers, &mut history, &mut counter_moves, None, &mut eval_state, true, &nodes, u64::MAX, None, &stop, &tt)
+    match ab_search(board, depth, alpha, beta, 0, &mut killers, &mut history, &mut counter_moves, None, &mut eval_state, true, &nodes, u64::MAX, None, &stop, &tt) {
+        SearchValue::Score(score) => score,
+        SearchValue::Aborted => unreachable!("unbounded alpha_beta search aborted"),
+    }
 }
 
 /// Recursive alpha-beta with move ordering, killer heuristic, history, NMP, LMR, and TT.
@@ -1385,11 +1640,11 @@ fn ab_search<E: SearchEvaluation>(
     deadline: Option<std::time::Instant>,
     stop: &AtomicBool,
     tt: &TTable,
-) -> i32 {
+) -> SearchValue {
     nodes.fetch_add(1, Ordering::Relaxed);
 
     if nodes.load(Ordering::Relaxed) >= node_limit || time_up(deadline, stop) {
-        return eval_state.evaluate(board);
+        return SearchValue::Aborted;
     }
 
     if depth == 0 {
@@ -1398,7 +1653,7 @@ fn ab_search<E: SearchEvaluation>(
 
     // Hard ply cap: prevents stack overflow from unlimited check extensions
     // in perpetual-check positions. Any position at this depth is quiesced.
-    if ply >= 2 * MAX_DEPTH {
+    if ply >= MAX_SEARCH_PLY {
         return quiescence(board, alpha, beta, ply, eval_state, nodes, node_limit, deadline, stop);
     }
 
@@ -1417,12 +1672,12 @@ fn ab_search<E: SearchEvaluation>(
             let tt_score = tt_score_probe(entry.score, ply);
             match entry.flag {
                 TT_EXACT => {
-                    if tt_score >= beta { return beta; }
-                    if tt_score <= alpha { return alpha; }
-                    return tt_score;
+                    if tt_score >= beta { return SearchValue::Score(beta); }
+                    if tt_score <= alpha { return SearchValue::Score(alpha); }
+                    return SearchValue::Score(tt_score);
                 }
-                TT_LOWER => { if tt_score >= beta { return beta; } }
-                TT_UPPER => { if tt_score <= alpha { return alpha; } }
+                TT_LOWER => { if tt_score >= beta { return SearchValue::Score(beta); } }
+                TT_UPPER => { if tt_score <= alpha { return SearchValue::Score(alpha); } }
                 _ => {}
             }
         }
@@ -1441,9 +1696,16 @@ fn ab_search<E: SearchEvaluation>(
     if allow_null && !in_check && depth >= 3 && board.occupied().count_ones() >= 10 {
         let null_board = board.make_null_move();
         let r = TUNE_NMP_REDUCTION.load(Ordering::Relaxed) as u32;
-        let score = -ab_search(&null_board, depth - 1 - r, -beta, -beta + 1, ply + 1, killers, history, counter_moves, None, eval_state, false, nodes, node_limit, deadline, stop, tt);
+        let null_result = ab_search(&null_board, depth - 1 - r, -beta, -beta + 1, ply + 1, killers, history, counter_moves, None, eval_state, false, nodes, node_limit, deadline, stop, tt).negated();
+        if nodes.load(Ordering::Relaxed) >= node_limit || time_up(deadline, stop) {
+            return SearchValue::Aborted;
+        }
+        let score = match null_result {
+            SearchValue::Score(score) => score,
+            SearchValue::Aborted => return SearchValue::Aborted,
+        };
         if score >= beta {
-            return beta;
+            return SearchValue::Score(beta);
         }
     }
 
@@ -1452,7 +1714,13 @@ fn ab_search<E: SearchEvaluation>(
     // allow_null=false keeps the sub-search cheap. original_tt_entry (captured above)
     // ensures SE doesn't fire on the shallow entry IID writes.
     if IID_ENABLE.load(Ordering::Relaxed) && tt_move.is_none() && depth >= 4 && !in_check {
-        ab_search(board, depth - 2, alpha, beta, ply, killers, history, counter_moves, prev_move, eval_state, false, nodes, node_limit, deadline, stop, tt);
+        let iid_result = ab_search(board, depth - 2, alpha, beta, ply, killers, history, counter_moves, prev_move, eval_state, false, nodes, node_limit, deadline, stop, tt);
+        if iid_result == SearchValue::Aborted
+            || nodes.load(Ordering::Relaxed) >= node_limit
+            || time_up(deadline, stop)
+        {
+            return SearchValue::Aborted;
+        }
         tt_move = tt.probe(hash).and_then(|e| e.best_move());
     }
 
@@ -1480,12 +1748,19 @@ fn ab_search<E: SearchEvaluation>(
                     }
                     let new_board = make_move(board, mv);
                     let se_score = with_real_child(eval_state, board, &new_board, |child_state| {
-                        -ab_search(
+                        ab_search(
                             &new_board, se_depth.saturating_sub(1), -se_beta, -se_beta + 1,
                             ply + 1, killers, history, counter_moves, None, child_state, false,
                             nodes, node_limit, deadline, stop, tt,
-                        )
+                        ).negated()
                     });
+                    if nodes.load(Ordering::Relaxed) >= node_limit || time_up(deadline, stop) {
+                        return SearchValue::Aborted;
+                    }
+                    let se_score = match se_score {
+                        SearchValue::Score(score) => score,
+                        SearchValue::Aborted => return SearchValue::Aborted,
+                    };
                     if se_score >= se_beta {
                         se_best = se_score;
                         break 'se;
@@ -1505,9 +1780,9 @@ fn ab_search<E: SearchEvaluation>(
 
     if moves.is_empty() {
         if in_check {
-            return -(CHECKMATE - ply as i32);
+            return SearchValue::Score(-(CHECKMATE - ply as i32));
         }
-        return 0;
+        return SearchValue::Score(0);
     }
 
     order_moves(board, &mut moves, killers, ply, tt_move, history, counter_moves, prev_move);
@@ -1539,15 +1814,13 @@ fn ab_search<E: SearchEvaluation>(
     let original_alpha = alpha;
     let mut best_mv: Option<(u8, u8)> = None;
 
-    let mut searched_all = true;
     // Track quiet moves searched before a cutoff (for history malus)
     let mut quiets_searched = [(0u8, 0u8); 128];
     let mut num_quiets = 0usize;
 
     for (move_index, mv) in moves.iter().enumerate() {
         if nodes.load(Ordering::Relaxed) >= node_limit || time_up(deadline, stop) {
-            searched_all = false;
-            break;
+            return SearchValue::Aborted;
         }
 
         let new_board = make_move(board, mv);
@@ -1572,27 +1845,39 @@ fn ab_search<E: SearchEvaluation>(
         let score = with_real_child(eval_state, board, &new_board, |child_state| {
             if move_index == 0 {
                 // PV move: full window + full depth, plus singular extension if applicable.
-                -ab_search(&new_board, depth - 1 + singular_extension as u32, -beta, -alpha, ply + 1, killers, history, counter_moves, mv_prev, child_state, true, nodes, node_limit, deadline, stop, tt)
+                ab_search(&new_board, depth - 1 + singular_extension as u32, -beta, -alpha, ply + 1, killers, history, counter_moves, mv_prev, child_state, true, nodes, node_limit, deadline, stop, tt).negated()
             } else {
                 // Non-PV moves: null window first (cheap probe), re-search on fail-high.
                 let null_score;
 
                 // --- Late Move Reductions (applied on top of null window) ---
                 if depth >= 3 && move_index > TUNE_LMR_MOVE_INDEX.load(Ordering::Relaxed) as usize && !is_capture && !is_killer && !in_check {
-                    null_score = -ab_search(&new_board, depth - 2, -alpha - 1, -alpha, ply + 1, killers, history, counter_moves, mv_prev, child_state, true, nodes, node_limit, deadline, stop, tt);
+                    null_score = ab_search(&new_board, depth - 2, -alpha - 1, -alpha, ply + 1, killers, history, counter_moves, mv_prev, child_state, true, nodes, node_limit, deadline, stop, tt).negated();
                 } else {
-                    null_score = -ab_search(&new_board, depth - 1, -alpha - 1, -alpha, ply + 1, killers, history, counter_moves, mv_prev, child_state, true, nodes, node_limit, deadline, stop, tt);
+                    null_score = ab_search(&new_board, depth - 1, -alpha - 1, -alpha, ply + 1, killers, history, counter_moves, mv_prev, child_state, true, nodes, node_limit, deadline, stop, tt).negated();
+                }
+
+                if nodes.load(Ordering::Relaxed) >= node_limit || time_up(deadline, stop) {
+                    return SearchValue::Aborted;
                 }
 
                 // Fail-high on null window: this move might be genuinely better.
                 // Re-search at full depth + full window to get the real score.
-                if null_score > alpha && null_score < beta {
-                    -ab_search(&new_board, depth - 1, -beta, -alpha, ply + 1, killers, history, counter_moves, mv_prev, child_state, true, nodes, node_limit, deadline, stop, tt)
-                } else {
-                    null_score
+                match null_score {
+                    SearchValue::Score(score) if score > alpha && score < beta => {
+                        ab_search(&new_board, depth - 1, -beta, -alpha, ply + 1, killers, history, counter_moves, mv_prev, child_state, true, nodes, node_limit, deadline, stop, tt).negated()
+                    }
+                    result => result,
                 }
             }
         });
+        if nodes.load(Ordering::Relaxed) >= node_limit || time_up(deadline, stop) {
+            return SearchValue::Aborted;
+        }
+        let score = match score {
+            SearchValue::Score(score) => score,
+            SearchValue::Aborted => return SearchValue::Aborted,
+        };
 
         if score >= beta {
             if !is_capture {
@@ -1612,7 +1897,7 @@ fn ab_search<E: SearchEvaluation>(
             }
             // Beta cutoff is always reliable — one move proves it
             tt.store(hash, depth as u8, tt_score_store(beta, ply), TT_LOWER, Some((mv.from_sq, mv.to_sq)));
-            return beta;
+            return SearchValue::Score(beta);
         }
         if score > alpha {
             alpha = score;
@@ -1625,25 +1910,10 @@ fn ab_search<E: SearchEvaluation>(
         }
     }
 
-    // If truncated before any move improved alpha, we have no real search result.
-    // Return static eval instead of the original alpha (which could be -INF).
-    if !searched_all && alpha == original_alpha {
-        return eval_state.evaluate(board);
-    }
+    let flag = if alpha > original_alpha { TT_EXACT } else { TT_UPPER };
+    tt.store(hash, depth as u8, tt_score_store(alpha, ply), flag, best_mv.or(tt_move));
 
-    // Only store TT entries from complete searches.
-    // Truncated searches (node limit) haven't evaluated all moves,
-    // so UPPER bound ("no move beats alpha") is unreliable.
-    // If alpha improved in a truncated search, store as LOWER bound
-    // (we know score >= alpha, but there may be better moves unsearched).
-    if searched_all {
-        let flag = if alpha > original_alpha { TT_EXACT } else { TT_UPPER };
-        tt.store(hash, depth as u8, tt_score_store(alpha, ply), flag, best_mv.or(tt_move));
-    } else if alpha > original_alpha {
-        tt.store(hash, depth as u8, tt_score_store(alpha, ply), TT_LOWER, best_mv);
-    }
-
-    alpha
+    SearchValue::Score(alpha)
 }
 
 /// Search for the best move at the given depth.
@@ -1692,7 +1962,7 @@ fn best_move_with_state<E: SearchEvaluation>(
     for mv in moves {
         let new_board = make_move(board, &mv);
         let score = with_real_child(&mut eval_state, board, &new_board, |child_state| {
-            -ab_search(
+            ab_search(
                 &new_board,
                 depth - 1,
                 -beta,
@@ -1709,9 +1979,13 @@ fn best_move_with_state<E: SearchEvaluation>(
                 None,
                 &stop,
                 &tt,
-            )
+            ).negated()
         });
         debug_assert_eq!(eval_state.stack_depth(), root_stack_depth);
+        let score = match score {
+            SearchValue::Score(score) => score,
+            SearchValue::Aborted => return None,
+        };
         if score > alpha {
             alpha = score;
             best = Some((mv, score));
@@ -1772,7 +2046,7 @@ fn smp_worker<E: SearchEvaluation>(
             }
             let new_board = make_move(board, mv);
             let score = with_real_child(&mut eval_state, board, &new_board, |child_state| {
-                -ab_search(
+                ab_search(
                     &new_board,
                     depth - 1,
                     -beta,
@@ -1789,9 +2063,16 @@ fn smp_worker<E: SearchEvaluation>(
                     deadline,
                     stop,
                     tt,
-                )
+                ).negated()
             });
             debug_assert_eq!(eval_state.stack_depth(), root_stack_depth);
+            let score = match score {
+                SearchValue::Score(score) => score,
+                SearchValue::Aborted => return nodes.load(Ordering::Relaxed),
+            };
+            if nodes.load(Ordering::Relaxed) >= node_limit || time_up(deadline, stop) {
+                return nodes.load(Ordering::Relaxed);
+            }
             if score > alpha {
                 alpha = score;
             }
@@ -1816,6 +2097,7 @@ mod root_budget_test_hook {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) enum Checkpoint {
+        BeforeChild,
         BeforeScore,
         AfterScore,
     }
@@ -1955,13 +2237,14 @@ mod root_budget_test_hook {
     }
 }
 
-pub fn best_move_nodes(board: &Board, node_limit: u64, deadline: Option<std::time::Instant>, network: Option<&nnue::Network>, num_threads: usize) -> Option<SearchOutcome> {
+pub fn best_move_nodes(board: &Board, node_limit: u64, deadline: Option<std::time::Instant>, network: Option<&nnue::Network>, num_threads: usize) -> Option<RootSearchResult> {
     let moves = generate_moves(board);
     if moves.is_empty() {
         return None;
     }
+    let fallback = moves[0].clone();
 
-    match network {
+    let scored = match network {
         Some(network) => best_move_nodes_with_state(
             board,
             node_limit,
@@ -1978,7 +2261,12 @@ pub fn best_move_nodes(board: &Board, node_limit: u64, deadline: Option<std::tim
             moves,
             PestoSearchState,
         ),
-    }
+    };
+
+    Some(match scored {
+        Some(outcome) => RootSearchResult::Scored(outcome),
+        None => RootSearchResult::Fallback(fallback),
+    })
 }
 
 fn best_move_nodes_with_state<E: SearchEvaluation>(
@@ -2082,13 +2370,27 @@ fn best_move_nodes_with_state<E: SearchEvaluation>(
                         index
                     };
 
+                    #[cfg(test)]
+                    if root_budget_test_hook::should_abort(
+                        depth,
+                        root_attempt,
+                        move_index,
+                        ordered_moves.len(),
+                        root_budget_test_hook::Checkpoint::BeforeChild,
+                        alpha_init,
+                        beta_init,
+                    ) {
+                        completed = false;
+                        break;
+                    }
+
                     let new_board = make_move(board, mv);
                     let score = with_real_child(
                         &mut eval_state,
                         board,
                         &new_board,
                         |child_state| {
-                            -ab_search(
+                            ab_search(
                                 &new_board,
                                 depth - 1,
                                 -beta,
@@ -2105,10 +2407,18 @@ fn best_move_nodes_with_state<E: SearchEvaluation>(
                                 deadline,
                                 &stop,
                                 &tt,
-                            )
+                            ).negated()
                         },
                     );
                     debug_assert_eq!(eval_state.stack_depth(), root_stack_depth);
+
+                    let score = match score {
+                        SearchValue::Score(score) => score,
+                        SearchValue::Aborted => {
+                            completed = false;
+                            break;
+                        }
+                    };
 
                     let budget_exhausted =
                         nodes.load(Ordering::Relaxed) >= node_limit || time_up(deadline, &stop);
@@ -2283,6 +2593,7 @@ pub fn parse_uci_move(board: &Board, uci: &str) -> Option<Move> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use std::sync::Arc;
 
     type MoveSignature = (u8, u8, Option<u8>, u8);
 
@@ -2415,6 +2726,710 @@ mod tests {
             [[[0i32; 64]; 64]; 2],
             [[None; 64]; 2],
         )
+    }
+
+    #[derive(Clone)]
+    struct CountingSearchState {
+        value: i32,
+        eval_calls: Arc<AtomicU64>,
+        depth: usize,
+        max_depth: Arc<AtomicU64>,
+    }
+
+    impl CountingSearchState {
+        fn new(value: i32) -> Self {
+            Self {
+                value,
+                eval_calls: Arc::new(AtomicU64::new(0)),
+                depth: 1,
+                max_depth: Arc::new(AtomicU64::new(1)),
+            }
+        }
+    }
+
+    impl SearchEvaluation for CountingSearchState {
+        fn evaluate(&self, _board: &Board) -> i32 {
+            self.eval_calls.fetch_add(1, Ordering::Relaxed);
+            self.value
+        }
+
+        fn push_child(&mut self, _parent: &Board, _child: &Board) {
+            self.depth += 1;
+            self.max_depth
+                .fetch_max(self.depth as u64, Ordering::Relaxed);
+        }
+
+        fn pop_child(&mut self) {
+            assert!(self.depth > 1);
+            self.depth -= 1;
+        }
+
+        fn fork_root(&self) -> Self {
+            Self {
+                value: self.value,
+                eval_calls: Arc::clone(&self.eval_calls),
+                depth: 1,
+                max_depth: Arc::clone(&self.max_depth),
+            }
+        }
+
+        fn stack_depth(&self) -> usize {
+            self.depth
+        }
+    }
+
+    fn searched_at(snapshot: &qsearch_test_observer::Snapshot, ply: usize) -> Vec<String> {
+        snapshot
+            .searched
+            .iter()
+            .filter(|(searched_ply, _)| *searched_ply == ply)
+            .map(|(_, mv)| mv.clone())
+            .collect()
+    }
+
+    fn run_counted_qsearch_result(
+        board: &Board,
+        ply: usize,
+        alpha: i32,
+        beta: i32,
+        state: &mut CountingSearchState,
+        nodes: &AtomicU64,
+        node_limit: u64,
+        deadline: Option<std::time::Instant>,
+        stop: &AtomicBool,
+    ) -> SearchValue {
+        quiescence(
+            board,
+            alpha,
+            beta,
+            ply,
+            state,
+            nodes,
+            node_limit,
+            deadline,
+            stop,
+        )
+    }
+
+    fn run_counted_qsearch(
+        board: &Board,
+        ply: usize,
+        alpha: i32,
+        beta: i32,
+        state: &mut CountingSearchState,
+        nodes: &AtomicU64,
+        node_limit: u64,
+        deadline: Option<std::time::Instant>,
+        stop: &AtomicBool,
+    ) -> i32 {
+        match run_counted_qsearch_result(
+            board, ply, alpha, beta, state, nodes, node_limit, deadline, stop,
+        ) {
+            SearchValue::Score(score) => score,
+            SearchValue::Aborted => panic!("unbounded qsearch test unexpectedly aborted"),
+        }
+    }
+
+    fn legacy_noncheck_qsearch(
+        board: &Board,
+        mut alpha: i32,
+        beta: i32,
+        ply: usize,
+        nodes: &mut u64,
+        searched: &mut Vec<(usize, String)>,
+    ) -> i32 {
+        assert!(
+            !is_in_check(board),
+            "legacy no-op corpus entered checked qsearch at ply {ply}"
+        );
+        *nodes += 1;
+
+        let all_moves = generate_moves(board);
+        if all_moves.is_empty() {
+            return 0;
+        }
+
+        let stand_pat = evaluate(board);
+        if stand_pat >= beta {
+            return beta;
+        }
+        if stand_pat > alpha {
+            alpha = stand_pat;
+        }
+
+        for mv in legacy_quiescence_moves(board) {
+            searched.push((ply, mv.to_uci()));
+            let child = make_move(board, &mv);
+            assert!(
+                !is_in_check(&child),
+                "retained capture {} entered checked qsearch from ply {ply}",
+                mv.to_uci()
+            );
+            let score = -legacy_noncheck_qsearch(
+                &child,
+                -beta,
+                -alpha,
+                ply + 1,
+                nodes,
+                searched,
+            );
+            if score >= beta {
+                return beta;
+            }
+            if score > alpha {
+                alpha = score;
+            }
+        }
+
+        alpha
+    }
+
+    #[test]
+    fn checked_qsearch_searches_every_reviewed_evasion_in_order() {
+        let cases = [
+            (
+                "A quiet king",
+                "k7/8/2K5/8/8/8/8/R7 b - - 0 1",
+                vec!["a8b8"],
+            ),
+            (
+                "B interposition",
+                "kb6/8/2K5/8/8/8/8/R7 b - - 0 1",
+                vec!["b8a7"],
+            ),
+            (
+                "C capture checker",
+                "k7/8/2KB4/8/8/8/8/Rr6 b - - 0 1",
+                vec!["b1a1"],
+            ),
+            (
+                "D negative SEE",
+                "kq6/2N5/2K5/2B5/8/8/8/8 b - - 0 1",
+                vec!["b8c7"],
+            ),
+            (
+                "E mixed",
+                "kb6/8/2KB4/8/8/8/8/Rr6 b - - 0 1",
+                vec!["b1a1", "b8a7"],
+            ),
+            (
+                "F double check",
+                "4k3/8/8/1B6/8/8/8/K3R3 b - - 0 1",
+                vec!["e8f7", "e8d8", "e8f8"],
+            ),
+            (
+                "H/I promotion evasions",
+                "8/8/8/8/8/1K6/1p6/k6R b - - 0 1",
+                vec!["b2b1q", "b2b1r", "b2b1b", "b2b1n"],
+            ),
+            (
+                "L en passant",
+                "k7/8/8/3pP3/4K3/8/8/8 w - d6 0 1",
+                vec![
+                    "e5d6", "e4d5", "e4d3", "e4e3", "e4f3", "e4d4", "e4f4",
+                    "e4f5",
+                ],
+            ),
+        ];
+
+        for (label, fen, expected) in cases {
+            let board = Board::from_fen(fen).unwrap();
+            assert!(is_in_check(&board), "{label}: fixture is not checked");
+            if label == "D negative SEE" {
+                let evasion = parse_uci_move(&board, "b8c7").unwrap();
+                assert_eq!(see(&board, &evasion), -580);
+            }
+
+            let observer = qsearch_test_observer::install(Default::default());
+            let mut state = CountingSearchState::new(0);
+            let nodes = AtomicU64::new(0);
+            let stop = AtomicBool::new(false);
+            let _ = run_counted_qsearch(
+                &board,
+                MAX_SEARCH_PLY - 1,
+                -INF,
+                INF,
+                &mut state,
+                &nodes,
+                u64::MAX,
+                None,
+                &stop,
+            );
+            let snapshot = qsearch_test_observer::snapshot();
+            drop(observer);
+
+            assert_eq!(
+                searched_at(&snapshot, MAX_SEARCH_PLY - 1),
+                expected,
+                "{label}: checked evasion set/order changed"
+            );
+            assert_eq!(state.stack_depth(), 1, "{label}: stack did not balance");
+        }
+    }
+
+    #[test]
+    fn checked_qsearch_never_uses_stand_pat() {
+        let board = Board::from_fen("k7/8/2K5/8/8/8/8/R7 b - - 0 1").unwrap();
+        let observer = qsearch_test_observer::install(Default::default());
+        let mut state = CountingSearchState::new(10_000);
+        let nodes = AtomicU64::new(0);
+        let stop = AtomicBool::new(false);
+
+        let _ = run_counted_qsearch(
+            &board,
+            MAX_SEARCH_PLY - 1,
+            -INF,
+            1,
+            &mut state,
+            &nodes,
+            u64::MAX,
+            None,
+            &stop,
+        );
+        let snapshot = qsearch_test_observer::snapshot();
+        drop(observer);
+
+        assert_eq!(
+            searched_at(&snapshot, MAX_SEARCH_PLY - 1),
+            vec!["a8b8"]
+        );
+        assert_eq!(
+            state.eval_calls.load(Ordering::Relaxed),
+            1,
+            "only the nonchecked boundary child may be evaluated"
+        );
+    }
+
+    #[test]
+    fn qsearch_terminal_and_boundary_contract_is_exact() {
+        let mate = Board::from_fen("k7/8/2KB4/8/8/8/8/R7 b - - 0 1").unwrap();
+        let stalemate = Board::from_fen("k7/2Q5/2K5/8/8/8/8/8 b - - 0 1").unwrap();
+        let checked = Board::from_fen("k7/8/2K5/8/8/8/8/R7 b - - 0 1").unwrap();
+        let quiet = Board::startpos();
+
+        for (label, board, expected) in [
+            ("G mate", &mate, -(CHECKMATE - MAX_SEARCH_PLY as i32)),
+            ("J stalemate", &stalemate, 0),
+            ("M checked boundary", &checked, 0),
+        ] {
+            let observer = qsearch_test_observer::install(Default::default());
+            let mut state = CountingSearchState::new(777);
+            let nodes = AtomicU64::new(0);
+            let stop = AtomicBool::new(false);
+            let score = run_counted_qsearch(
+                board,
+                MAX_SEARCH_PLY,
+                -INF,
+                INF,
+                &mut state,
+                &nodes,
+                u64::MAX,
+                None,
+                &stop,
+            );
+            let snapshot = qsearch_test_observer::snapshot();
+            drop(observer);
+
+            assert_eq!(score, expected, "{label}: wrong boundary result");
+            assert_eq!(state.eval_calls.load(Ordering::Relaxed), 0, "{label}: evaluated");
+            assert!(searched_at(&snapshot, MAX_SEARCH_PLY).is_empty());
+            assert!(snapshot.max_ply <= MAX_SEARCH_PLY);
+        }
+
+        let observer = qsearch_test_observer::install(Default::default());
+        let mut state = CountingSearchState::new(777);
+        let nodes = AtomicU64::new(0);
+        let stop = AtomicBool::new(false);
+        let score = run_counted_qsearch(
+            &quiet,
+            MAX_SEARCH_PLY,
+            -100,
+            100,
+            &mut state,
+            &nodes,
+            u64::MAX,
+            None,
+            &stop,
+        );
+        let snapshot = qsearch_test_observer::snapshot();
+        drop(observer);
+        assert_eq!(score, 100, "noncheck boundary did not preserve fail-hard stand-pat");
+        assert_eq!(state.eval_calls.load(Ordering::Relaxed), 1);
+        assert!(searched_at(&snapshot, MAX_SEARCH_PLY).is_empty());
+
+        let observer = qsearch_test_observer::install(Default::default());
+        let mut state = CountingSearchState::new(0);
+        let nodes = AtomicU64::new(0);
+        let stop = AtomicBool::new(false);
+        let _ = run_counted_qsearch(
+            &checked,
+            MAX_SEARCH_PLY - 1,
+            -INF,
+            INF,
+            &mut state,
+            &nodes,
+            u64::MAX,
+            None,
+            &stop,
+        );
+        let snapshot = qsearch_test_observer::snapshot();
+        drop(observer);
+        assert_eq!(snapshot.max_ply, MAX_SEARCH_PLY);
+        assert!(snapshot.entries.iter().all(|event| event.ply <= MAX_SEARCH_PLY));
+        assert_eq!(state.stack_depth(), 1);
+    }
+
+    #[test]
+    fn qsearch_checked_budget_guards_stop_new_evasions() {
+        let mixed = Board::from_fen("kb6/8/2KB4/8/8/8/8/Rr6 b - - 0 1").unwrap();
+
+        let observer = qsearch_test_observer::install(Default::default());
+        let mut state = CountingSearchState::new(0);
+        let nodes = AtomicU64::new(0);
+        let stop = AtomicBool::new(false);
+        let expired = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let result = run_counted_qsearch_result(
+            &mixed,
+            MAX_SEARCH_PLY - 1,
+            -INF,
+            INF,
+            &mut state,
+            &nodes,
+            u64::MAX,
+            Some(expired),
+            &stop,
+        );
+        let snapshot = qsearch_test_observer::snapshot();
+        drop(observer);
+        assert_eq!(result, SearchValue::Aborted);
+        assert!(searched_at(&snapshot, MAX_SEARCH_PLY - 1).is_empty());
+        assert_eq!(state.stack_depth(), 1);
+
+        let observer = qsearch_test_observer::install(Default::default());
+        let mut state = CountingSearchState::new(0);
+        let nodes = AtomicU64::new(0);
+        let stop = AtomicBool::new(false);
+        let result = run_counted_qsearch_result(
+            &mixed,
+            MAX_SEARCH_PLY - 1,
+            -INF,
+            INF,
+            &mut state,
+            &nodes,
+            2,
+            None,
+            &stop,
+        );
+        let snapshot = qsearch_test_observer::snapshot();
+        drop(observer);
+        assert_eq!(result, SearchValue::Aborted);
+        assert_eq!(searched_at(&snapshot, MAX_SEARCH_PLY - 1).len(), 1);
+        assert_eq!(nodes.load(Ordering::Relaxed), 2);
+        assert_eq!(state.stack_depth(), 1);
+
+        let quiets = Board::from_fen("4k3/8/8/1B6/8/8/8/K3R3 b - - 0 1").unwrap();
+        let observer = qsearch_test_observer::install(qsearch_test_observer::Config {
+            forced_first: Vec::new(),
+            stop_after_child: Some((MAX_SEARCH_PLY - 1, 1)),
+        });
+        let mut state = CountingSearchState::new(0);
+        let nodes = AtomicU64::new(0);
+        let stop = AtomicBool::new(false);
+        let result = run_counted_qsearch_result(
+            &quiets,
+            MAX_SEARCH_PLY - 1,
+            -INF,
+            INF,
+            &mut state,
+            &nodes,
+            u64::MAX,
+            None,
+            &stop,
+        );
+        let snapshot = qsearch_test_observer::snapshot();
+        drop(observer);
+        assert_eq!(result, SearchValue::Aborted);
+        assert_eq!(searched_at(&snapshot, MAX_SEARCH_PLY - 1).len(), 1);
+        assert!(stop.load(Ordering::Relaxed));
+        assert_eq!(state.stack_depth(), 1);
+
+        let boundary = Board::from_fen("k7/8/2K5/8/8/8/8/R7 b - - 0 1").unwrap();
+        let observer = qsearch_test_observer::install(Default::default());
+        let mut state = CountingSearchState::new(0);
+        let nodes = AtomicU64::new(0);
+        let stop = AtomicBool::new(true);
+        let score = run_counted_qsearch(
+            &boundary,
+            MAX_SEARCH_PLY,
+            -INF,
+            INF,
+            &mut state,
+            &nodes,
+            u64::MAX,
+            None,
+            &stop,
+        );
+        let snapshot = qsearch_test_observer::snapshot();
+        drop(observer);
+        assert_eq!(score, 0);
+        assert_eq!(state.eval_calls.load(Ordering::Relaxed), 0);
+        assert!(searched_at(&snapshot, MAX_SEARCH_PLY).is_empty());
+    }
+
+    #[test]
+    fn lazy_smp_private_budget_abort_cannot_publish_a_shared_tt_bound() {
+        // Odd Lazy-SMP workers start at depth 2. The two ordering-only seeds
+        // force h8h7 at the helper root and then b1a1, which gives check. The
+        // helper's private three-node budget is consumed by the depth-1 AB
+        // node, depth-0 AB node, and checked qsearch entry, before any evasion.
+        let helper_root =
+            Board::from_fen("k6r/8/2K5/8/8/8/8/1R6 b - - 0 1").unwrap();
+        let root_move = parse_uci_move(&helper_root, "h8h7").unwrap();
+        let white_child = make_move(&helper_root, &root_move);
+        let checking_move = parse_uci_move(&white_child, "b1a1").unwrap();
+        let checked_child = make_move(&white_child, &checking_move);
+        assert!(is_in_check(&checked_child));
+        assert!(!generate_moves(&checked_child).is_empty());
+
+        let tt = TTable::new();
+        let root_hash = helper_root.zobrist_hash();
+        let white_child_hash = white_child.zobrist_hash();
+        let forced_root = Some((root_move.from_sq, root_move.to_sq));
+        let forced_check = Some((checking_move.from_sq, checking_move.to_sq));
+        tt.store(root_hash, 0, 0, TT_UPPER, forced_root);
+        tt.store(white_child_hash, 0, 0, TT_UPPER, forced_check);
+
+        let stop = AtomicBool::new(false);
+        let (helper_nodes, snapshot) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let observer = qsearch_test_observer::install(Default::default());
+                    let nodes = smp_worker(
+                        &helper_root,
+                        &tt,
+                        &stop,
+                        None,
+                        3,
+                        CountingSearchState::new(0),
+                        1,
+                    );
+                    let snapshot = qsearch_test_observer::snapshot();
+                    drop(observer);
+                    (nodes, snapshot)
+                })
+                .join()
+                .expect("controlled Lazy-SMP helper panicked")
+        });
+
+        assert_eq!(helper_nodes, 3);
+        let checked_entry = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.in_check)
+            .expect("helper did not enter the intended checked qsearch");
+        assert!(!checked_entry.legal_moves.is_empty());
+        assert!(
+            snapshot.searched.is_empty(),
+            "the exhausted helper searched an evasion"
+        );
+
+        // Both ordering-only seeds must remain unchanged. Under the old
+        // numeric-abort bug, checked qsearch returned -INF, its parent negated
+        // that to +INF, and the depth-1 node replaced the second seed with a
+        // false lower bound visible through the shared TT.
+        for (hash, expected_move) in [
+            (root_hash, forced_root),
+            (white_child_hash, forced_check),
+        ] {
+            let retained = tt.probe(hash).expect("ordering seed disappeared");
+            assert_eq!(retained.score, 0);
+            assert_eq!(retained.depth, 0);
+            assert_eq!(retained.flag, TT_UPPER);
+            assert_eq!(retained.best_move(), expected_move);
+            assert!(retained.score.abs() < TT_MATE_SCORE_THRESHOLD);
+        }
+
+        // Exercise the public finite-node Threads=2 route as the owner-side
+        // control: despite private helper exhaustion, it must return a legal,
+        // finite completed tuple rather than a bogus mate/INF result.
+        let owner_board = Board::startpos();
+        let owner = match best_move_nodes(&owner_board, 10_000, None, None, 2)
+            .expect("Threads=2 finite-node search returned no root result")
+        {
+            RootSearchResult::Scored(outcome) => outcome,
+            RootSearchResult::Fallback(mv) => panic!(
+                "Threads=2 finite-node search unexpectedly fell back to {}",
+                mv.to_uci()
+            ),
+        };
+        assert!(
+            generate_moves(&owner_board)
+                .iter()
+                .any(|mv| move_signature(mv) == move_signature(&owner.best_move)),
+            "Threads=2 finite-node search returned an illegal move"
+        );
+        assert!(owner.score.abs() < INF);
+        assert!(owner.depth >= 1);
+    }
+
+    #[test]
+    fn noncheck_qsearch_matches_frozen_legacy_inside_declared_domain() {
+        let corpus = [
+            "4k3/8/8/3q4/2P5/8/8/4K3 w - - 0 1",
+            "4k3/8/5n2/3p4/8/8/8/3QK3 w - - 0 1",
+            "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1",
+            "4k3/8/8/8/8/8/1p2K3/R7 b - - 0 1",
+        ];
+
+        for fen in corpus {
+            let board = Board::from_fen(fen).unwrap();
+            assert!(!is_in_check(&board), "corpus root is checked: {fen}");
+
+            let mut legacy_nodes = 0u64;
+            let mut legacy_searched = Vec::new();
+            let legacy_score = legacy_noncheck_qsearch(
+                &board,
+                -INF,
+                INF,
+                0,
+                &mut legacy_nodes,
+                &mut legacy_searched,
+            );
+
+            let observer = qsearch_test_observer::install(Default::default());
+            let nodes = AtomicU64::new(0);
+            let stop = AtomicBool::new(false);
+            let mut state = PestoSearchState;
+            let candidate_score = quiescence(
+                &board,
+                -INF,
+                INF,
+                0,
+                &mut state,
+                &nodes,
+                u64::MAX,
+                None,
+                &stop,
+            );
+            let candidate_score = match candidate_score {
+                SearchValue::Score(score) => score,
+                SearchValue::Aborted => panic!("unbounded noncheck qsearch aborted for {fen}"),
+            };
+            let snapshot = qsearch_test_observer::snapshot();
+            drop(observer);
+
+            assert_eq!(candidate_score, legacy_score, "score drift for {fen}");
+            assert_eq!(nodes.load(Ordering::Relaxed), legacy_nodes, "node drift for {fen}");
+            assert_eq!(snapshot.searched, legacy_searched, "move/order drift for {fen}");
+            assert!(snapshot.entries.iter().all(|entry| !entry.in_check));
+        }
+    }
+
+    #[test]
+    fn qsearch_cycle_stops_at_ply_128_and_balances_nnue_stack() {
+        let board = Board::from_fen(
+            "3r1bR1/p1kn1p2/Bp1p4/4p1q1/1p2Pp2/P2K4/3N3P/2R5 b - - 3 29",
+        )
+        .unwrap();
+        let observer = qsearch_test_observer::install(qsearch_test_observer::Config {
+            forced_first: vec![
+                (125, "d7c5".to_string()),
+                (126, "c1c5".to_string()),
+                (127, "d6c5".to_string()),
+            ],
+            stop_after_child: Some((127, 1)),
+        });
+        let network = nnue::Network::from_random();
+        let mut state = NnueSearchState::from_root(&network, &board);
+        let nodes = AtomicU64::new(0);
+        let stop = AtomicBool::new(false);
+
+        let score = quiescence(
+            &board,
+            -INF,
+            INF,
+            125,
+            &mut state,
+            &nodes,
+            u64::MAX,
+            None,
+            &stop,
+        );
+        let snapshot = qsearch_test_observer::snapshot();
+        drop(observer);
+
+        assert_eq!(score, SearchValue::Aborted);
+        assert_eq!(snapshot.max_ply, MAX_SEARCH_PLY);
+        assert!(snapshot.entries.iter().all(|event| event.ply <= MAX_SEARCH_PLY));
+        for (ply, expected) in [(125, "d7c5"), (126, "c1c5"), (127, "d6c5")] {
+            assert_eq!(searched_at(&snapshot, ply).first().map(String::as_str), Some(expected));
+        }
+        let boundary = snapshot
+            .entries
+            .iter()
+            .find(|event| event.ply == MAX_SEARCH_PLY)
+            .expect("cycle did not reach ply 128");
+        assert!(boundary.in_check);
+        assert!(!boundary.legal_moves.is_empty());
+        assert_eq!(state.stack_depth(), 1);
+    }
+
+    #[test]
+    fn qsearch_observer_raii_clears_after_panic() {
+        let result = std::panic::catch_unwind(|| {
+            let _observer = qsearch_test_observer::install(qsearch_test_observer::Config {
+                forced_first: vec![(0, "a1a1".to_string())],
+                stop_after_child: None,
+            });
+            let mut moves = generate_moves(&Board::startpos());
+            qsearch_test_observer::prepare_and_record(0, &mut moves);
+        });
+        assert!(result.is_err());
+        let _observer = qsearch_test_observer::install(Default::default());
+    }
+
+    #[test]
+    fn tt_mate_scores_cover_complete_search_ply_range() {
+        assert_eq!(MAX_SEARCH_PLY, 128);
+        assert_eq!(TT_MATE_SCORE_THRESHOLD, 49_872);
+
+        for ply in [0usize, 63, 64, 127, 128] {
+            let positive = CHECKMATE - ply as i32;
+            let negative = -positive;
+
+            let stored_positive = tt_score_store(positive, ply);
+            let stored_negative = tt_score_store(negative, ply);
+            assert_eq!(
+                stored_positive, CHECKMATE,
+                "positive mate was not made ply-independent at ply {ply}"
+            );
+            assert_eq!(
+                stored_negative, -CHECKMATE,
+                "negative mate was not made ply-independent at ply {ply}"
+            );
+            assert_eq!(tt_score_probe(stored_positive, ply), positive);
+            assert_eq!(tt_score_probe(stored_negative, ply), negative);
+        }
+
+        let stored_positive = tt_score_store(49_873, 127);
+        let stored_negative = tt_score_store(-49_873, 127);
+        assert_eq!(stored_positive, 50_000);
+        assert_eq!(stored_negative, -50_000);
+        assert_eq!(tt_score_probe(stored_positive, 128), 49_872);
+        assert_eq!(tt_score_probe(stored_negative, 128), -49_872);
+
+        assert_eq!(tt_score_store(49_872, 128), 50_000);
+        assert_eq!(tt_score_store(-49_872, 128), -50_000);
+        assert_eq!(tt_score_probe(50_000, 128), 49_872);
+        assert_eq!(tt_score_probe(-50_000, 128), -49_872);
+
+        for ordinary in [49_871, -49_871] {
+            assert_eq!(tt_score_store(ordinary, 128), ordinary);
+            assert_eq!(tt_score_probe(ordinary, 128), ordinary);
+        }
+
+        assert!(CHECKMATE - 127 > CHECKMATE - 128);
+        assert!(-(CHECKMATE - 127) < -(CHECKMATE - 128));
     }
 
     #[test]
@@ -2829,7 +3844,55 @@ mod tests {
         assert!(fixed.is_some(), "fixed-depth NNUE search returned no move");
 
         let iterative = best_move_nodes(&board, 1_000, None, Some(&network), 2);
-        assert!(iterative.is_some(), "iterative NNUE search returned no move");
+        assert!(
+            matches!(iterative, Some(RootSearchResult::Scored(_))),
+            "iterative NNUE search returned no scored move"
+        );
+    }
+
+    #[test]
+    fn pair82_tiny_node_limits_return_raw_legal_fallback() {
+        let board = Board::from_fen("1r6/8/8/3k4/P7/K7/8/5R2 w - - 29 74").unwrap();
+        let legal_moves = generate_moves(&board);
+        assert_eq!(legal_moves.len(), 16);
+        assert_eq!(legal_moves[0].to_uci(), "a4a5");
+
+        for threads in [1, 2] {
+            for node_limit in [1, 2] {
+                let result = best_move_nodes(&board, node_limit, None, None, threads)
+                    .expect("Pair-82 is nonterminal");
+                match result {
+                    RootSearchResult::Fallback(mv) => {
+                        assert_eq!(mv.to_uci(), "a4a5");
+                        assert!(legal_moves.iter().any(|legal| {
+                            move_signature(legal) == move_signature(&mv)
+                        }));
+                    }
+                    RootSearchResult::Scored(outcome) => panic!(
+                        "nodes {node_limit}, Threads={threads} fabricated scored result {} at depth {}",
+                        outcome.score,
+                        outcome.depth
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn node_limited_terminal_roots_do_not_create_fallbacks() {
+        let checkmate = Board::from_fen(
+            "r1bqkb1r/pppp1Qpp/2n2n2/4p3/2B1P3/8/PPPP1PPP/RNB1K1NR b KQkq - 0 4",
+        )
+        .unwrap();
+        let stalemate = Board::from_fen("k7/2Q5/2K5/8/8/8/8/8 b - - 0 1").unwrap();
+
+        for (label, board) in [("checkmate", checkmate), ("stalemate", stalemate)] {
+            assert!(generate_moves(&board).is_empty(), "{label} fixture has moves");
+            assert!(
+                best_move_nodes(&board, 1, None, None, 1).is_none(),
+                "{label} received a root fallback"
+            );
+        }
     }
 
     struct RootHookReset;
@@ -2845,6 +3908,38 @@ mod tests {
         use root_budget_test_hook::{
             Checkpoint, Config, MoveTarget, ScoreScript,
         };
+
+        let pair82 = Board::from_fen("1r6/8/8/3k4/P7/K7/8/5R2 w - - 29 74").unwrap();
+        for threads in [1, 2] {
+            let config = Config {
+                depth: 1,
+                abort_attempt: 1,
+                move_target: MoveTarget::Index(0),
+                checkpoint: Checkpoint::BeforeChild,
+                score_script: ScoreScript::HoldAlpha,
+            };
+            root_budget_test_hook::install(config);
+            let reset = RootHookReset;
+
+            let actual = best_move_nodes(&pair82, u64::MAX, None, None, threads)
+                .expect("Pair-82 must retain a legal root fallback");
+            let state = root_budget_test_hook::take();
+            drop(reset);
+
+            let event = state.hit.expect("pre-child root hook did not fire");
+            assert_eq!(event.depth, 1);
+            assert_eq!(event.attempt, 1);
+            assert_eq!(event.move_index, 0);
+            assert_eq!(event.checkpoint, Checkpoint::BeforeChild);
+            match actual {
+                RootSearchResult::Fallback(mv) => assert_eq!(mv.to_uci(), "a4a5"),
+                RootSearchResult::Scored(outcome) => panic!(
+                    "pre-child abort fabricated score {} at depth {}",
+                    outcome.score,
+                    outcome.depth
+                ),
+            }
+        }
 
         let board = Board::startpos();
         let depth_one = best_move(&board, 1, None)
@@ -2970,8 +4065,15 @@ mod tests {
             root_budget_test_hook::install(config);
             let reset = RootHookReset;
 
-            let actual = best_move_nodes(&board, u64::MAX, None, None, 1)
-                .unwrap_or_else(|| panic!("{label}: expected preserved depth-1 result"));
+            let actual = match best_move_nodes(&board, u64::MAX, None, None, 1)
+                .unwrap_or_else(|| panic!("{label}: expected preserved depth-1 result"))
+            {
+                RootSearchResult::Scored(outcome) => outcome,
+                RootSearchResult::Fallback(mv) => panic!(
+                    "{label}: fallback {} replaced completed depth 1",
+                    mv.to_uci()
+                ),
+            };
             let state = root_budget_test_hook::take();
             drop(reset);
 

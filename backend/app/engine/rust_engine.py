@@ -90,12 +90,13 @@ class RustEngine:
         wtime_ms: int | None = None,
         btime_ms: int | None = None,
         movetime_ms: int | None = None,
-    ) -> tuple[str, int]:
+    ) -> tuple[str, int | None]:
         """Send position + go, return (uci_move, eval_cp).
 
         Priority: movetime_ms > wtime_ms/btime_ms > node limit.
 
-        eval_cp is from side-to-move perspective.
+        eval_cp is from side-to-move perspective, or None when the engine did
+        not complete a scored root result.
         """
         self._send(f"position fen {fen}")
         if movetime_ms is not None:
@@ -107,7 +108,7 @@ class RustEngine:
         lines = self._wait_for("bestmove")
 
         # Parse eval from info lines
-        eval_cp = 0
+        eval_cp: int | None = None
         for line in lines:
             if "score cp" in line:
                 parts = line.split()
