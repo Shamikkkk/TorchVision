@@ -159,7 +159,7 @@ The binding report under
 SHA-256
 `FFD1C1C94D6216FF279BC8BDE45594D6C0A730506D78E109B5FF8E319724FBEA`.
 
-The merged-main executable is live at 354,816 bytes, MD5
+The August 9 Ticket #2 deployment was 354,816 bytes, MD5
 `62D0D6F024CFFF580538E174BB8BA779`, and SHA-256
 `B3E075A46DA72335F40E822A9EAA65B9219D20F7FDA8269B9A619D588F26AA40`.
 It reproduced both deterministic anchors after deployment. Casual 3+2
@@ -168,6 +168,11 @@ shakedown game [`0B5jsiKu`](https://lichess.org/0B5jsiKu) then completed with
 process leak. This game is operational-health evidence only. Ticket #2 has no
 Elo result, no measured playing-strength claim, and required no rollback.
 **TICKET #2 OPERATIONALLY CLOSED.**
+
+[PR #3](HISTORY.md#native-uci-searchmoves-december-15-2026) superseded that
+executable on December 15, 2026. Native `searchmoves` enforcement preserved
+both unrestricted bench anchors. The offline endgame checks and live shakedown
+establish correctness and operation, not a new speed baseline or Elo result.
 
 ---
 

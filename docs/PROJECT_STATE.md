@@ -1,12 +1,42 @@
 # Pyro project state
 
+## PR #3 deployment and shakedown — December 15, 2026
+
+**Operationally closed. PyroBotTorch was offline at shutdown.** Verify the
+processes, deployed files and Git refs again before any operational action.
+
+- [PR #3](https://github.com/Shamikkkk/TorchVision/pull/3) merged
+  `ebf5ebcd87ccddca74f778c6df87d2c80f5dcaa3` into `main` as
+  `a6664b97d2af8cd50a5bd8a913216071cb4d1d13`. Pyro now enforces UCI
+  `searchmoves` at the root, including SMP helpers. The separate external
+  bridge patch restores the board after a failed tablebase probe. Neither
+  the web tablebase selector nor Ticket #5a was part of this deployment.
+- Installed executable: `C:\Users\shami\OneDrive\Documents\torch\engine\target\release\pyro.exe`,
+  365,056 bytes, MD5 `0E95E415172F6A459BF7B8DA117EB8C6`, SHA-256
+  `D6C21F60D8800E795681E582C5FCC0963EBA5EAF0DF69CE74CA77EE9934BC051`.
+  The executable alone was replaced. Both `engine/pyro.nnue` and
+  `engine/target/release/pyro.nnue` retained SHA-256
+  `A06CFEBD7C22D0B45F08BA94A276FD2A7CF8B3CD76C54DD308B2EEAA1A579591`.
+  SCReLU-512 is the default; `--no-nnue` still selects PeSTO+Tal.
+- Rollback target: the superseded Ticket #2 build, **not** the Ticket #1
+  backups in the August notes. Both copies verified; no rollback was needed.
+  See [deployment record and exact backup paths](../HISTORY.md#native-uci-searchmoves-december-15-2026).
+- Offline: 222/222 protocol checks and 28/28 bridge checks passed, plus
+  3/3 targeted move-list tests. Both unrestricted bench anchors held.
+  Live: [`8qn5J3I0`](https://lichess.org/8qn5J3I0), 5+0, 33/33 legal plies,
+  White won by `17.Qxb7#`. The one-game bridge used Threads=2, not the web
+  app's Threads=4. No live tablebase or restricted search occurred. The
+  engine and bridge exited; neither an Elo nor a speed result was measured.
+
+## Historical context for the August records
+
 Ticket #2 deployment and shakedown snapshot: **August 9, 2026**. Ticket #2 was
 preserved as `ce1aa5aaeb7c9d57dd2a8a37c1546f5213d097e6` and merged into
 `main` by `876632c875338a89a013d380f7fb7c3f5de958f5`. This records the
 verified documentation-time state; current Git and runtime state must still be
 checked rather than inferred from this snapshot.
 
-Labels used below:
+Below, “current” refers to the cited audit, not a later checkout or runtime:
 
 - **Verified current fact**: reproduced from the current repository,
   filesystem, report contents, hashes, or process table during this audit.
@@ -208,18 +238,18 @@ Labels used below:
   deterministic hook isolation audit, and first deployment rollback are
   recorded in `HISTORY.md`. They were not rerun by this audit.
 
-## Deployment and NNUE
+## Deployment and NNUE through August 9, 2026
 
-- **August 9, 2026 current deployment fact:** live executable
-  `engine/target/release/pyro.exe` is 354,816 bytes, MD5
+- **August 9, 2026 Ticket #2 deployment:** the then-live executable
+  `engine/target/release/pyro.exe` was 354,816 bytes, MD5
   `62D0D6F024CFFF580538E174BB8BA779`, SHA-256
   `B3E075A46DA72335F40E822A9EAA65B9219D20F7FDA8269B9A619D588F26AA40`.
-  It is the fresh authoritative release built from merged `main` at
+  It was the release built from merged `main` at
   `876632c...`, and it passed UCI plus both deterministic anchors before and
   after atomic deployment. Deployment-time elapsed values are non-binding.
 - **Verified deployment artifact:** the preserved merged-main release is
   `C:\torch_data\pyro_ticket2_20260808_731824c\artifacts\merged-main\pyro.exe`;
-  it has the same 354,816-byte size, MD5, and SHA-256 as the live executable.
+  it matched the then-live Ticket #2 executable in size, MD5 and SHA-256.
 - **Verified deployment fact:** the previous Ticket #1 executable is retained
   at `C:\torch_data\pyro_deploy_backups\pyro_before_ticket2_20260809_092641.exe`
   and
@@ -271,9 +301,9 @@ Labels used below:
   and interpreter PID 9600; no restart was required. These PIDs are not durable
   identifiers and must be rechecked before future operational work.
 
-## Live Lichess state and shakedown
+## Lichess state and shakedowns through August 9, 2026
 
-- **Verified current fact:** PyroBotTorch is online through the external native
+- **August 9 snapshot:** PyroBotTorch was online through the external native
   Python lichess-bot bridge at `C:\lichess-bot`. Windows represents the one
   logical bridge as a venv-launcher/interpreter process chain. There is no
   persistent watchdog or autostart; sleep, logout, reboot, or process failure
@@ -385,11 +415,10 @@ Labels used below:
   `HISTORY.md`; no standalone failure transcript was among the three referenced
   JSON reports. The post-fix harness report and both rollback binaries survive.
 
-## Current status and unresolved items
+## August closure notes and unresolved items
 
-- **Verified current fact:** the native lichess-bot bridge is running and
-  PyroBotTorch is online. No game-engine `pyro.exe` is expected while the bot
-  is idle. Docker remains unused for this deployment.
+- The August bridge ran natively, without Docker. The later PR #3 session
+  ended with the bridge stopped, not waiting for another challenge.
 - **August 3, 2026 deployment-documentation fact:** Ticket #1 was implemented,
   independently reviewed, preserved, merged into `main`, deployed, and
   operationally verified. Its then-live executable SHA-256 was
@@ -409,8 +438,8 @@ Labels used below:
 - **Historically reported fact:** Pyro still emits mate-range UCI scores as
   centipawns rather than `score mate N`; this cosmetic issue was outside the
   timed-root fix.
-- **August 9, 2026 closure fact:** Ticket #2 is merged, throughput-accepted,
-  deployed, operationally verified, and closed. The live executable SHA-256 is
+- **August 9, 2026 closure fact:** Ticket #2 was merged, throughput-accepted,
+  deployed, operationally verified, and closed. Its executable SHA-256 was
   `B3E075A46DA72335F40E822A9EAA65B9219D20F7FDA8269B9A619D588F26AA40`;
   both NNUE files remain
   `A06CFEBD7C22D0B45F08BA94A276FD2A7CF8B3CD76C54DD308B2EEAA1A579591`.
@@ -418,9 +447,10 @@ Labels used below:
 
 ## Next decision
 
-- No next engine ticket is authorized or unambiguously selected by this
-  closure. Any further engine change requires a separate planning decision and
-  explicit authorization; the existing roadmap order remains advisory only.
+- PR #3 closure does not authorize another deployment, restart or engine
+  change. The preserved Ticket #5a branch is separate from this release;
+  do not infer the deployed binary's contents from the branch checked out
+  beside it.
 - Branch cleanup, lichess-bot upstream updates, README corrections, persistent
   autostart/watchdog work, and all other roadmap items remain separate,
   non-authorized decisions.
