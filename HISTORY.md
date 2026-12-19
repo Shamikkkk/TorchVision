@@ -3427,7 +3427,7 @@ independent sensitivity review. The final experimental verdict was
 an Elo or measured playing-strength result.
 
 A fresh merged-main release from `876632c...` was deployed atomically with
-`System.IO.File.Replace`. The live executable is 354,816 bytes, MD5
+`System.IO.File.Replace`. The then-live executable was 354,816 bytes, MD5
 `62D0D6F024CFFF580538E174BB8BA779`, SHA-256
 `B3E075A46DA72335F40E822A9EAA65B9219D20F7FDA8269B9A619D588F26AA40`.
 Post-deployment UCI and both deterministic anchors passed; observed deployment
@@ -3461,3 +3461,99 @@ inferred from the normal launch, authenticated sibling net, and deployed
 default. The shakedown is operational-health evidence, not benchmark or Elo
 evidence. **TICKET #2 OPERATIONALLY CLOSED.** No further Ticket #2 engine work
 or rollback is pending.
+
+## Native UCI searchmoves (December 15, 2026)
+
+[PR #3](https://github.com/Shamikkkk/TorchVision/pull/3) closed a gap between
+the tablebase and the engine: the bridge could identify drawing moves and
+Pyro could still play a losing move outside that list. Two separate fixes
+were needed.
+
+- **External bridge (December 13, outside this repository).** In
+  `C:\lichess-bot\lib\engine_wrapper.py`, the Syzygy and Gaviota scorers now
+  pop the trial move in `finally`. A failed probe leaves the original position,
+  turn and move stack intact for the next probe or engine fallback. Patched
+  SHA-256: `E00E95C8FCAF9E4B327C28EC65B6F816EEB3F4B17DD5B95A807A4E6C4CA8C6E9`.
+  Recheck this local patch on bridge upgrades. The integration tests below used
+  Syzygy, not Gaviota.
+- **Native engine.** Commit `ebf5ebcd87ccddca74f778c6df87d2c80f5dcaa3`
+  merged into `main` as `a6664b97d2af8cd50a5bd8a913216071cb4d1d13`.
+  Only `engine/src/main.rs` and `engine/src/search.rs` changed. Fixed-depth,
+  timed and node-limited searches, including retries and SMP helpers, use
+  the requested subset of generated legal root moves. This preserves move
+  flags and promotion choices without restricting replies. Empty, malformed,
+  illegal or repeated `searchmoves` clauses return `bestmove (none)` rather
+  than widening the search. If no iteration completes with a valid list,
+  Pyro returns the first allowed move in generator order without a fictitious
+  score. This is not Ticket #5a's general root fallback.
+
+### Offline checks and executable-only deployment
+
+The reviewed tree (`8b1d420485ed8fbb2bca4be34f00b1a1ba0b41c2`) matched
+the merge. The original release tests passed (34 + 62). The resumed preflight
+used the same candidate and excluded the interrupted run. All 20 unrestricted
+depth-8 comparisons (40 transcripts across NNUE and PeSTO) matched on move,
+score, depth and nodes. The incident returned `Qg1#` at depths 1–12. At
+`go wtime 137330 btime 190309 winc 0 binc 0`, fresh processes returned
+`Qf2#` 10/10 at Threads=1 and `Qg1#` 10/10 at Threads=2, all scoring 49999.
+The preceding position retained `Nh3+` at depth 12 and on its original clock.
+
+After a disposable rollback trial, Windows `ReplaceFileW` installed the
+verified candidate without rebuilding it. Only
+`C:\Users\shami\OneDrive\Documents\torch\engine\target\release\pyro.exe`
+changed: 365,056 bytes, MD5 `0E95E415172F6A459BF7B8DA117EB8C6`, SHA-256
+`D6C21F60D8800E795681E582C5FCC0963EBA5EAF0DF69CE74CA77EE9934BC051`.
+Both NNUE files retained SHA-256
+`A06CFEBD7C22D0B45F08BA94A276FD2A7CF8B3CD76C54DD308B2EEAA1A579591`.
+The 51 pre-swap and 53 post-swap identities matched expectations. The two
+verified rollback copies of Ticket #2 (354,816 bytes each, SHA-256
+`B3E075A46DA72335F40E822A9EAA65B9219D20F7FDA8269B9A619D588F26AA40`) are:
+
+- `C:\torch_data\pyro_deploy_backups\pyro_before_searchmoves_20261215_140056_f2c6e8b1.exe`
+- `engine/target/release/pyro.before_searchmoves.20261215_140056_f2c6e8b1.replace-backup.exe`
+
+All nine installed-binary checks exited 0; no live rollback was needed.
+
+- At Threads=1, depth 8, NNUE chose `e2e4` (+37 cp) and `--no-nnue`
+  PeSTO+Tal chose `d2d4` (+8 cp). One new incident process per thread
+  setting (1 and 2) returned `Qg1#`, score 49999.
+- Protocol: 222/222 cases passed across Threads=1/2/4 and both evaluations.
+  All 126 valid move lists were obeyed.
+- Offline bridge with Threads=2 and a local move sink: 28/28 passed
+  (18 direct Syzygy, 4 win/draw/loss shortlists, 6 NNUE fallbacks), plus
+  3/3 targeted list checks. With distance-to-zeroing data masked, Syzygy
+  scored all 19 legal rook-position moves. Pyro selected the drawing
+  `g4d4` from `g4g8 g4d4 g4g3 g4g2`; the losing `g4c4` was excluded.
+- Unrestricted bench v1 (Threads=1, depth 8, ten positions per mode) retained
+  NNUE 5,065,087 nodes / `a8df66621c8eb452` and PeSTO 4,900,866 nodes /
+  `18bd8f3c9614b0db`. Checksums were independently recomputed.
+
+### One-game Lichess shakedown
+
+In [`8qn5J3I0`](https://lichess.org/8qn5J3I0), casual 5+0 Standard Blitz,
+PyroBotTorch (White) beat TorchVision29 **1–0 by 17.Qxb7#**. Replay verified
+33/33 legal plies and final FEN
+`1k1r1b1r/pQpqpppp/8/P3Pb2/2pP4/2P3PP/4P1B1/RNB1K2R b KQ - 0 17`.
+The bridge logged NNUE loading and Threads=2. The process path and on-disk
+executable hash were checked during play, not the process memory. The first
+three White moves came from the book and the next 14 matched engine replies.
+All 17 successful submissions matched the PGN in order. A read timeout on
+`10.Bg2` recovered on retry without a missing or duplicate ply.
+
+The engine exited 0. The bridge logged `Game over` and `Process Freed. Count: 0`,
+then exited without a restart or orphan. PyroBotTorch was offline at closure.
+The game never dropped below 27 pieces and contained no `go searchmoves`.
+It verified live play and shutdown; the restriction proof is **offline**.
+No Elo or throughput claim. **PR #3 operationally closed.**
+
+Retained PGN: `C:\lichess-bot\game_records\PyroBotTorch vs TorchVision29 - 8qn5J3I0.pgn`,
+SHA-256 `967B26AE0012632C4002DF3F03AFF359B29BD1D4C25C15A57BD0AD90CDE02822`.
+Reports under `C:\Users\shami\.codex\visualizations\2026\07\22\019f8b32-4914-7d22-a5c9-fa537ab7e65f`
+(relative path → SHA-256):
+
+- `uci-pr3-preflight-20261215-a6664b9-resume-a9187c31/preflight-result.md` →
+  `754CA747E70B7ACE1939D4D3504E9C6AE3F55A4E94D1FBB96FB5093815BB1992`
+- `uci-pr3-deploy-20261215-a6664b9-f2c6e8b1/deployment-report.md` →
+  `F04B19380F3AE7208D11465E0B66B19491FD15498C73E2CD422B49451B0C5A5D`
+- `pyro-live-pr3-20261215-3d7c0af2/shakedown-report.md` →
+  `C83480D2D9A522E26ED592A44E389B2E1A49A7D5EAF9CD3FC4B4ABA3B484A96D`

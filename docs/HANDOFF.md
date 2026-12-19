@@ -1,30 +1,26 @@
 # Pyro concise handoff
 
-Verified: August 9, 2026.
+## PR #3 closure — December 15, 2026
 
-## Current state
-
-- Repository: `C:\Users\shami\OneDrive\Documents\torch`. Ticket #2 was
-  preserved as `ce1aa5aaeb7c9d57dd2a8a37c1546f5213d097e6` and merged into
-  `main` by `876632c875338a89a013d380f7fb7c3f5de958f5`. At this verification
-  snapshot, `main`, `HEAD`, and `origin/main` matched that merge and the only
-  worktree dirt was the pre-existing lowercase ` m bullet`, with nothing
-  staged. Check Git rather than treating this snapshot as permanent, and keep
-  `bullet` excluded from unrelated work.
+- **PyroBotTorch ended offline.** The single-game bridge exited cleanly.
+  Do not restart it or deploy anything without explicit authorization.
+- Release: `main` merge `a6664b97d2af8cd50a5bd8a913216071cb4d1d13`,
+  deployed executable SHA-256
+  `D6C21F60D8800E795681E582C5FCC0963EBA5EAF0DF69CE74CA77EE9934BC051`.
+  Ticket #2 is the rollback build. See [project state](PROJECT_STATE.md)
+  and [evidence and backup paths](../HISTORY.md#native-uci-searchmoves-december-15-2026).
+- Native `searchmoves` enforcement and the separate board-restoration patch
+  in `C:\lichess-bot\lib\engine_wrapper.py` passed offline endgame checks.
+  Recheck the external patch after bridge updates. Game
+  [`8qn5J3I0`](https://lichess.org/8qn5J3I0) verified 33 legal plies,
+  `17.Qxb7#` and shutdown, not live tablebase use.
 - The deployed engine defaults to the style-gated SCReLU-512 NNUE. The
   application uses Threads=4; `PYRO_NO_NNUE=1` retains the protected
-  PeSTO+Tal `--no-nnue` fallback.
-- The live Ticket #2 executable is 354,816 bytes, MD5
-  `62D0D6F024CFFF580538E174BB8BA779`, SHA-256
-  `B3E075A46DA72335F40E822A9EAA65B9219D20F7FDA8269B9A619D588F26AA40`.
-  Both live NNUE files remain SHA-256
-  `A06CFEBD7C22D0B45F08BA94A276FD2A7CF8B3CD76C54DD308B2EEAA1A579591`.
-- PyroBotTorch is online through the external native Python lichess-bot bridge
-  at `C:\lichess-bot`. The bridge intentionally uses Threads=2, accepts one
-  game at a time, and remains running while idle. No `pyro.exe` process is
-  expected until an eligible game begins.
-- There is no persistent watchdog or autostart. Sleep, logout, reboot, or a
-  process failure will take the bot offline.
+  PeSTO+Tal `--no-nnue` fallback. The bridge used Threads=2, concurrency one.
+- At reconciliation, `fix/bounded-in-check-quiescence` was preserved at
+  `6b9471aa463cbcb904d838bb1c7cbd9857239688` in the original checkout
+  with 12 outstanding paths. Neither those edits nor #5a are in the PR #3
+  release. Verify worktree and branch before editing; keep `bullet` excluded.
 
 ## Timed-root live correctness shakedown passed
 
@@ -70,8 +66,8 @@ Deterministic fixed-work anchors:
 The isolated candidate is 327,168 bytes, SHA-256
 `906E06247DE3D68D80639E7CDF63519DFD7167D191BB1E401FC0D2CB551ABF00`.
 It was not deployed during Ticket #19 validation. Its instrumentation was later
-preserved, entered the live line with Ticket #1, and remains in the current
-Ticket #2 executable.
+preserved, entered the live line with Ticket #1, and was verified again
+on the PR #3 executable.
 
 ## Ticket #1 completed, deployed, and shakedown-verified
 
@@ -199,10 +195,8 @@ No further Ticket #2 engine work or rollback is pending.
 
 ## Next planning boundary
 
-Ticket #2 is finished. No next engine ticket is selected or authorized by this
-handoff. Any further engine change requires a separate planning task and
-explicit implementation authorization; Ticket #16 and every other roadmap
-candidate remain separate and unauthorized.
+PR #3 is closed. This handoff does not authorize merging #5a, changing
+the outstanding files, starting games or implementing another ticket.
 
 Verify live hashes, rollback copies, bridge state, and active engine processes
 before future operational work. Old merged branch references, bridge upstream

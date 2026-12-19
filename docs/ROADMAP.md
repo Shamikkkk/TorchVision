@@ -5,7 +5,12 @@ Detailed technical rationale and estimates remain in `STRENGTH_AUDIT.md`.
 Every future engine change remains subject to `AGENTS.md` and the mandatory
 timed-root-completion regression gate.
 
-## Planning state after Ticket #2 closure
+## Planning state after PR #3 closure
+
+Native UCI `searchmoves` enforcement is deployed and operationally closed.
+The external bridge's board-restoration patch is separate from the Rust PR.
+Ticket #5a was preserved separately, not merged or deployed with PR #3.
+No game, restart, merge or new experiment is authorized by this record.
 
 Ticket #2—cache move-order scores—is implemented, independently reviewed,
 throughput-accepted, merged, deployed, operationally verified, and closed. Its
@@ -62,7 +67,7 @@ outside the current authorization.
 - Completed and shipped: SCReLU-512 NNUE inference/deployment, protected PeSTO
   fallback, G2 Lazy SMP, and the timed-root-completion correctness fix. The
   fix also passed complete live Lichess shakedown game `SS1KiMLB` on August 1,
-  2026; PyroBotTorch remains online through the external bridge.
+  2026; the bridge stayed online after that historical game.
 - Completed and independently reviewed: Ticket #19 deterministic `bench` v1,
   aggregate node accounting, completed-search `nodes/time/nps` reporting, and
   strict throughput verification. Its current Git preservation status must be
@@ -90,11 +95,16 @@ outside the current authorization.
   10/10 pair wins, while PeSTO passed protection and both deterministic anchors
   remained exact. The 354,816-byte merged-main artifact, SHA-256
   `B3E075A46DA72335F40E822A9EAA65B9219D20F7FDA8269B9A619D588F26AA40`,
-  is deployed; casual 3+2 shakedown game
+  was deployed in August and superseded by PR #3; casual 3+2 shakedown game
   [`0B5jsiKu`](https://lichess.org/0B5jsiKu) completed with 73/73 legal plies,
   `37.e8=Q#`, clean exit, bridge recovery, and no process leak. No rollback or
   further Ticket #2 engine work is pending. These are throughput and
   operational-health results, not an Elo claim.
+- [PR #3](../HISTORY.md#native-uci-searchmoves-december-15-2026), December 15,
+  2026: offline protocol and tablebase-fallback checks passed on the installed
+  executable. Casual 5+0 game [`8qn5J3I0`](https://lichess.org/8qn5J3I0)
+  verified normal play and shutdown, not tablebase use or strength.
+  PyroBotTorch ended offline.
 - Rejected and closed: G9 sacrifice ordering bonus, DYNAMIC_BONUS, and
   COMP_BONUS as style mechanisms.
 - Permanently closed by its second/final strike: WDL blending for the Phase D
